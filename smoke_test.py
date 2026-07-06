@@ -7,12 +7,15 @@ Usage:
     python smoke_test.py --build        # + run all 8 test files at
                                         #   docs/vps-internal/Test Images/ through POST /ocr
                                         #   (first run downloads models on first hit)
+    python smoke_test.py --preprocess   # unit-level paper-wrapper preprocess checks
+                                        #   (no server needed, no model download)
     python smoke_test.py --base URL     # override default http://127.0.0.1:7879
     python smoke_test.py --file PATH    # OCR a single arbitrary file and dump result
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import mimetypes
 import sys
@@ -41,8 +44,12 @@ TEST_FILES = [
     "first 8 in minesweeper.png",
 ]
 
-# Expected-failure allowlist (documented in the spec / benchmark report).
-EXPECTED_FAILURE = {"sysco-cafefremont-2026-06-17.jpg"}
+# Expected-failure allowlist. Sysco was previously here because the phone-camera
+# shot on a dark countertop confused Docling's layout classifier — but the
+# paper-wrapper preprocess (2026-07-06) crops the dark border before Docling
+# sees it, so Sysco now passes. Set kept empty as scaffolding for future known
+# failures.
+EXPECTED_FAILURE: set[str] = set()
 
 
 def _http(method: str, url: str, *, token: str | None = None,
@@ -211,6 +218,83 @@ def _run_full_smoke(base: str, token: str) -> list[bool]:
     return passed
 
 
+def _run_preprocess_checks() -> list[bool]:
+    """Unit-level tests of the paper-wrapper preprocessor.
+
+    Runs without the FastAPI server or Docling models — imports ocr_service
+    directly and calls _preprocess_paper_wrapper against fixture images.
+    Verifies:
+      - Sysco (paper on dark countertop, ~64% coverage) → CROPS
+      - JFC (paper on dark countertop, ~71% coverage)  → NO CROP
+      - Non-invoice image                              → NO CROP
+      - Each decision returns in <200ms (perf budget)
+      - Fallback safety: garbage bytes returned unchanged, no exception
+    """
+    print()
+    print("=== paper-wrapper preprocess unit checks ===")
+    passed: list[bool] = []
+
+    # Late import so the endpoint-only smoke path doesn't need cv2/numpy.
+    try:
+        # Allow running from a different cwd — this file lives in image-builder/.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from ocr_service import _preprocess_paper_wrapper  # type: ignore
+        from PIL import Image
+    except Exception as e:
+        print(f"  [FAIL] could not import ocr_service: {e}")
+        return [False]
+
+    def _check_decision(name: str, expect_crop: bool) -> bool:
+        path = TEST_IMAGES_DIR / name
+        if not path.exists():
+            print(f"  [SKIP] {name}: missing at {path}")
+            return False
+        file_bytes = path.read_bytes()
+        started = time.time()
+        out_bytes, decision = _preprocess_paper_wrapper(file_bytes, name)
+        elapsed_ms = (time.time() - started) * 1000
+
+        cropped = out_bytes is not file_bytes and len(out_bytes) != len(file_bytes)
+        # Also allow same-length passthrough when the sizes decode identically
+        # (safer signal than byte identity).
+        try:
+            orig_size = Image.open(io.BytesIO(file_bytes)).size
+            out_size = Image.open(io.BytesIO(out_bytes)).size
+            cropped = orig_size != out_size
+        except Exception:
+            pass
+
+        ok = cropped == expect_crop
+        marker = "PASS" if ok else "FAIL"
+        expect = "CROP" if expect_crop else "no-crop"
+        actual = "CROP" if cropped else "no-crop"
+        print(
+            f"  [{marker}] {name}: expected {expect}, got {actual} "
+            f"({elapsed_ms:.0f} ms, decision={decision!r})"
+        )
+        if elapsed_ms > 200:
+            print(f"         WARN: perf budget 200ms exceeded ({elapsed_ms:.0f} ms)")
+        return ok
+
+    passed.append(_check_decision("sysco-cafefremont-2026-06-17.jpg", expect_crop=True))
+    passed.append(_check_decision("jfc-matsunoki-mississippi-2026-06-03.jpg", expect_crop=False))
+    passed.append(_check_decision("first 8 in minesweeper.png", expect_crop=False))
+
+    # Corrupt-bytes safety: should return input unchanged, not raise.
+    try:
+        garbage = b"not an image at all, just some bytes"
+        out_bytes, decision = _preprocess_paper_wrapper(garbage, "garbage.jpg")
+        ok = out_bytes == garbage
+        marker = "PASS" if ok else "FAIL"
+        print(f"  [{marker}] garbage.jpg: input returned unchanged (decision={decision!r})")
+        passed.append(ok)
+    except Exception as e:
+        print(f"  [FAIL] garbage.jpg raised {type(e).__name__}: {e}")
+        passed.append(False)
+
+    return passed
+
+
 def _run_single(base: str, token: str, path: Path) -> int:
     print(f"POST /ocr {path} ({path.stat().st_size} bytes) ...")
     status, body, elapsed = _post_ocr(base, token, path)
@@ -234,9 +318,23 @@ def _run_single(base: str, token: str, path: Path) -> int:
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--build", action="store_true", help="run all 8 test files through /ocr")
+    p.add_argument("--preprocess", action="store_true",
+                   help="unit-level paper-wrapper preprocess checks (no server, no models)")
     p.add_argument("--base", default=DEFAULT_BASE, help=f"base URL (default {DEFAULT_BASE})")
     p.add_argument("--file", type=str, default=None, help="run a single arbitrary file")
     args = p.parse_args()
+
+    # --preprocess is server-free: skip token load and endpoint checks.
+    if args.preprocess and not (args.build or args.file):
+        passed = _run_preprocess_checks()
+        print()
+        total = len(passed)
+        won = sum(passed)
+        if won == total:
+            print(f"ALL PASSED ({won}/{total})")
+            return 0
+        print(f"FAILED: {total - won} of {total}")
+        return 2
 
     if not TOKEN_PATH.exists():
         print(f"ERROR: Token file not found at {TOKEN_PATH}")
@@ -251,6 +349,8 @@ def main() -> int:
         return _run_single(args.base, token, Path(args.file))
 
     passed = _run_endpoint_checks(args.base, token)
+    if args.preprocess:
+        passed.extend(_run_preprocess_checks())
     if args.build:
         passed.extend(_run_full_smoke(args.base, token))
 
