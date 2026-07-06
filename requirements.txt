@@ -1,0 +1,20 @@
+# Vector+ Image Builder — pinned to versions verified in benchmark-venv on 2026-07-03.
+# Docling brings a big transitive tree (torch, transformers, opencv, etc.) — those
+# come along as sub-deps; we pin only the top-level packages we depend on directly.
+
+docling==2.109.0
+docling-core==2.86.0
+docling-parse==7.5.0
+docling-ibm-models==3.13.3
+easyocr==1.7.2
+truststore==0.10.4
+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pillow==10.4.0
+numpy>=1.24
+PyMuPDF>=1.24
+
+# Build-time only (packaging the exe; not needed to run main.py)
+pyinstaller>=6.5
