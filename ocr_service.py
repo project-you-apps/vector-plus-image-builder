@@ -268,14 +268,14 @@ def _ensure_docling() -> object:
         formulas_on = os.environ.get("VECTOR_PLUS_ENABLE_FORMULA_VLM", "").lower() in (
             "1", "true", "yes", "on",
         )
-        # Andy 2026-07-05 PM (Grant's pitch deck): force_full_page_ocr rasterizes
-        # every page and OCRs from the image, ignoring whatever text metadata the
-        # PDF ships with. This is critical for PDFs whose ToUnicode font maps are
-        # broken — Docling by default trusts the metadata and emits raw glyph IDs
-        # (`/gid00053`) when the map fails, which is unreadable. The Cart Builder
-        # classify_pdf gate routes such PDFs to Image Builder precisely so we can
-        # apply this stronger extraction. Cost: OCR runs on clean-text pages too,
-        # trading a modest speed penalty for extraction guarantee.
+        # force_full_page_ocr rasterizes every page and OCRs from the image,
+        # ignoring whatever text metadata the PDF ships with. Critical for PDFs
+        # whose ToUnicode font maps are broken — Docling by default trusts the
+        # metadata and emits raw glyph IDs (/gid00053) when the map fails, which
+        # is unreadable. The Cart Builder classify_pdf gate routes such PDFs to
+        # Image Builder precisely so we can apply this stronger extraction. Cost:
+        # OCR runs on clean-text pages too, trading a modest speed penalty for
+        # extraction guarantee.
         ocr_opts = EasyOcrOptions(lang=["en"], force_full_page_ocr=True)
         pipeline_opts = PdfPipelineOptions(
             do_ocr=True,
